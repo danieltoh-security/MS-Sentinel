@@ -1,0 +1,82 @@
+// The following KQL returns all 12 use cases, including those with no alerts observed.
+// Alert and incident results for all 12 rules
+// Run in your Sentinel workspace’s Logs. Adjust Lookback to cover your tests.
+let Lookback = 7d;
+let Rules = datatable(UseCase:int, UseCaseName:string, RuleId:string)
+[
+    1,  "Outside business hours", "9dbbdeee-676f-4315-a7e7-470352f160ce",
+    2,  "Backup / restore",       "3b598d16-f6cb-4d89-b28a-4720f14f53b8",
+    3,  "Obfuscated object",      "99bf9404-3525-4e79-8cf9-93579a3b915f",
+    4,  "Failed logins",          "3e7fb8c5-764b-41f4-a8a0-402820a06674",
+    5,  "Long-running queries",   "c8e47f39-bd36-4cc9-87d6-5801b17c0181",
+    6,  "Mass DELETE",            "8e18a00b-fd6a-455c-acf3-a64d213ca668",
+    7,  "Mass SELECT",            "5954a3ad-b3d8-48e0-8317-a2d830e8b26b",
+    8,  "SQL errors",             "6508f6f1-0db0-4b3a-a42b-92e8501485d4",
+    9,  "SHUTDOWN",               "a86f66fe-c0ce-4778-8ea8-d70ef5c715df",
+    10, "Unapproved user",        "f1d4289d-525c-40df-82ef-ca91a60e571d",
+    11, "Unapproved source IP",   "08d05c1a-23b3-4af1-9460-99c9da24e06a",
+    12, "DROP USER / LOGIN",      "f5c50aed-640b-40fd-b93c-49683aabcb92"
+];
+let MatchingAlerts = materialize(
+    SecurityAlert
+    | where TimeGenerated >= ago(Lookback)
+    | extend Properties = parse_json(ExtendedProperties)
+    | extend AnalyticsRuleIds =
+        parse_json(tostring(Properties["Analytic Rule Ids"]))
+    | mv-expand RawRuleId = AnalyticsRuleIds to typeof(string)
+    // Accept either a GUID or a full rule resource ID.
+    | extend RuleId = tolower(extract(
+        @"(?i)([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$",
+        1, RawRuleId))
+    | where RuleId in (Rules | project RuleId)
+    | where isnotempty(SystemAlertId)
+    | summarize LastAlertUtc = max(TimeGenerated)
+        by RuleId, SystemAlertId
+);
+let AlertSummary =
+    MatchingAlerts
+    | summarize
+        AlertCount = count(),
+        LastAlertUtc = max(LastAlertUtc)
+        by RuleId;
+let IncidentLinks =
+    SecurityIncident
+    | where TimeGenerated >= ago(Lookback)
+    // Incident updates create multiple rows: retain the latest snapshot.
+    | summarize arg_max(TimeGenerated, *) by IncidentName
+    | mv-expand LinkedAlertId = AlertIds to typeof(string)
+    | project
+        SystemAlertId = LinkedAlertId,
+        IncidentName,
+        IncidentNumber;
+let IncidentSummary =
+    MatchingAlerts
+    | join kind=inner IncidentLinks on SystemAlertId
+    | distinct RuleId, IncidentName, IncidentNumber
+    | summarize
+        LinkedIncidentCount = count(),
+        IncidentNumbers = make_set(IncidentNumber, 50)
+        by RuleId;
+Rules
+| join kind=leftouter AlertSummary on RuleId
+| join kind=leftouter IncidentSummary on RuleId
+| extend
+    AlertCount = coalesce(AlertCount, tolong(0)),
+    LinkedIncidentCount = coalesce(LinkedIncidentCount, tolong(0))
+| extend Observation = case(
+    AlertCount > 0 and LinkedIncidentCount > 0,
+        "Alert observed; linked incident observed",
+    AlertCount > 0,
+        "Alert observed; no linked incident observed",
+    "No alert observed in selected period"
+)
+| project
+    UseCase,
+    UseCaseName,
+    AlertCount,
+    LinkedIncidentCount,
+    LastAlertUtc,
+    IncidentNumbers,
+    Observation,
+    RuleId
+| order by UseCase asc
