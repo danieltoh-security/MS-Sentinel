@@ -1,0 +1,156 @@
+SQL AUDIT DETECTION TEST PACK
+============================
+There are 14 numbered SQL use-case files corresponding one-to-one to the rule
+IDs in 14-SQL-managed-instances-analytics-rules.json in this folder.
+Existing import and enablement files are not modified by this test pack.
+
+LIMITS AND SAFETY
+----------------
+Use an authorized dedicated non-production instance and coordinate the test
+window with the SOC. These scripts create/delete disposable objects and assign
+temporary privileged roles to NEW DISABLED logins. Never replace the test names
+with production names, run only fragments, or remove the collision checks.
+All numbered files default @AllowTest=0 and require explicit review/opt-in.
+They refuse execution inside an existing transaction. Use a fresh session with
+implicit transactions disabled; do not reuse a session with uncommitted work.
+Run the WHOLE selected SQL file in one SSMS query window; do not select individual
+statements. Execute one case at a time, not the entire folder.
+
+Rule 11 is SQL Database-only and CANNOT be positively tested on MI. Its file
+rejects MI execution and provides an optional real Azure SQL Database test.
+Cases 02/04/05/06 need a client to make new authentication connections.
+EXECUTE AS, SQL error simulation, and repeated SELECTs cannot replace this.
+No database/account/audit changes have been run by the authoring assistant.
+
+PREREQUISITES
+-------------
+1. Import the 14-rule JSON and enable the rules selected for testing. Enabling
+   a rule does not enable SQL auditing.
+2. Run 00-Audit-preflight.sql as an MI administrator. EngineEdition must be 8.
+3. Confirm an audit is STARTED, its intended server audit specification is ON,
+   and SQLSecurityAuditEvents are routed to the correct Sentinel workspace.
+4. Have the DBA add the missing native groups listed by the preflight:
+   DATABASE_ROLE_MEMBER_CHANGE_GROUP; FAILED_DATABASE_AUTHENTICATION_GROUP;
+   DATABASE_CHANGE_GROUP; FAILED_LOGIN_GROUP; SERVER_PRINCIPAL_CHANGE_GROUP;
+   SCHEMA_OBJECT_CHANGE_GROUP; SERVER_ROLE_MEMBER_CHANGE_GROUP.
+   Use your intended specification, not an unrelated support-operations audit.
+   Do not blindly ADD groups already configured. Audit-spec changes generally
+   require temporarily disabling the specification; plan the recording gap.
+   The pack intentionally does not alter your existing audit configuration.
+   BATCH_COMPLETED_GROUP can provide statement coverage but cannot replace real
+   authentication groups. Its log volume and sensitive statement text require
+   review. Prefer native groups rather than globally capturing every batch.
+5. The operator must be an authorized administrator; server-role tests require
+   sufficient sysadmin rights. No permissions are granted to your own account.
+6. Case 02 needs contained database authentication already enabled by the DBA.
+   The setup refuses to change that instance-wide security setting.
+7. Authentication cases require SQL authentication, not Entra-only mode. Do not
+   disable an organization's Entra-only policy for this pack; use an approved lab.
+8. The authentication helper needs PowerShell 7.2+ and System.Data.SqlClient.
+   It uses certificate-validated encrypted connections, does not bypass TLS,
+   and installs no packages. Run from a host that can already reach the MI.
+   Ordinary Cloud Shell cannot reach a private MI unless networking supports it.
+   Use MI private/VNet endpoint port 1433 or an ALREADY configured public endpoint
+   FQDN on port 3342. Never expose the MI publicly just to run this test.
+
+RUN ORDER AND EXPECTATIONS
+--------------------------
+01: ALTER ROLE ADD MEMBER on a new database role/user (no login).
+02: Run SQL setup, then helper -Case 02. Expect DATABASE AUTHENTICATION FAILED
+    (usually DBAF), not merely server-level LGIF. Verify the actual audit action.
+03: Create a new empty database, then DROP DATABASE that same database.
+04: Run SQL setup, then helper -Case 04 for one failed server login.
+05: Run SQL setup, then helper -Case 05 for six failures from one source.
+    Rule requires more than five and a valid client IPv4/IPv6 value.
+06: Run SQL setup, then helper -Case 06 for six failures against one account.
+    Rule requires a populated Actor. Some MI failures omit principal names;
+    if yours does, this rule cannot match that data. Report the limitation.
+07: Create a login, disable it, and remove it within one committed transaction.
+08: Create a disposable table, insert one generated row, and DROP TABLE.
+09: Add a disabled new login to securityadmin; remove it and drop the login.
+10: Add a disabled new login to sysadmin; remove it and drop the login.
+11: NOT APPLICABLE on MI. Optional loginmanager membership test in a separate
+    Azure SQL Database logical server's virtual master.
+12: Add then remove database ROLE membership. This is not DROP USER.
+13: Remove a disabled disposable login from securityadmin.
+14: Remove a disabled disposable login from setupadmin, avoiding rule 13 overlap.
+
+AUTHENTICATION HELPER EXAMPLES
+------------------------------
+After the matching SQL setup file, from PowerShell in this folder:
+
+.\Invoke-Sql14FailedAuthentication.ps1 -Server '<MI-FQDN>,1433' -Case 02 -AllowTest -WhatIf
+.\Invoke-Sql14FailedAuthentication.ps1 -Server '<MI-FQDN>,1433' -Case 02 -AllowTest
+.\Invoke-Sql14FailedAuthentication.ps1 -Server '<MI-FQDN>,1433' -Case 04 -AllowTest
+.\Invoke-Sql14FailedAuthentication.ps1 -Server '<MI-FQDN>,1433' -Case 05 -AllowTest
+.\Invoke-Sql14FailedAuthentication.ps1 -Server '<MI-FQDN>,1433' -Case 06 -AllowTest
+
+Run only the command for the selected case. The helper has no user-supplied
+username parameter, uses only its hardcoded disposable test identities, makes
+exactly one or six attempts, disables connection pooling/client retries, and
+stops on network, TLS, database-routing, or unexpected SQL errors.
+Policy/lockout is never disabled. Repeated wrong-password attempts can lock the
+test login; it is disposable and should be dropped afterward. Error 18486 is
+reported as an authentication rejection, not proof of a specific audit action.
+A missing login or disabled SQL authentication can also return 18456. Confirm the
+SQL setup succeeded and use raw audit evidence, not just the client exception.
+
+CLEANUP
+-------
+Cases 01/03/07/08/09/10/12/13/14 clean up on success.
+Server-login privilege tests use a transaction and roll back on an error.
+Database tests can leave a disposable database after a failure; the error names
+it. Inspect its ownership/content before any manual cleanup.
+Cases 02/04/05/06 intentionally leave objects until client testing is complete.
+After verifying the events, run ONLY the relevant cleanup as administrator:
+
+USE [master];
+DROP DATABASE [SentinelSql14_Case02]; -- case 02 only; inspect first
+DROP LOGIN [SentinelSql14_Login04]; -- case 04 only
+DROP LOGIN [SentinelSql14_Login05]; -- case 05 only
+DROP LOGIN [SentinelSql14_Login06]; -- case 06 only
+
+Do not run cleanup on an existing name unless you confirmed this test created it.
+Do not force-drop active databases or kill sessions to make cleanup succeed.
+An interrupted privilege test can retain an open transaction in the operator's
+session; inspect @@TRANCOUNT and explicitly ROLLBACK that test transaction.
+New random-password logins used for auth tests are not privileged, but remain
+enabled until cleanup; do not leave them in the instance after the test.
+Generated passwords are never printed by these scripts, but CREATE LOGIN/USER
+statement audit text may still contain sensitive values. Restrict audit access.
+
+VERIFY RESULTS
+--------------
+Run each section of Verify-test-events.kql separately, replacing the resource ID.
+First confirm raw audit rows with the expected action, statement, actor/target,
+success value, and source IP. Then run the exact imported detection query.
+Finally confirm the matching Sentinel SecurityAlert record/incident.
+Use KQL-return-all-14-use-cases.txt for one row per imported rule, including
+zero-alert rules, with alert counts, linked-incident counts, and incident numbers.
+Run the whole query in the target workspace's Logs; default Lookback is 7d.
+Linked incidents may be new or existing; rule 11 remains SQL Database-only.
+Allow ingestion plus the five-/ten-minute schedule. Short event-time query
+windows can miss late-arriving audit records; no alert is not proof of no event.
+Threshold attempts can straddle adjacent ten-minute schedule windows. If the
+six events are split, repeat the controlled case within one known run window,
+using a fresh prepared test login, or document the windowing limitation.
+Audit buffers flush asynchronously. Cleanup does not erase already generated
+audit events, but no client/SQL command guarantees successful delivery.
+
+INDIVIDUAL DOES NOT MEAN MUTUALLY EXCLUSIVE
+------------------------------------------
+The numbered files let you run a scenario independently. Related rules can
+still alert: failed-login single and threshold rules overlap; login setup can
+match rule 07; securityadmin add/remove can match 09/13/14; role-removal setup
+can match rule 01; disposable database cleanup can match rule 03.
+Do not label this as false-positive detection logic simply because several
+rules correctly detect the same authorized test. Coordinate incident handling.
+If you need isolated rule evaluation, run the selected query manually or
+coordinate a temporary approved rule state change; these scripts do not change
+Sentinel rules and do not suppress evidence.
+
+Sources:
+https://learn.microsoft.com/en-us/azure/azure-sql/managed-instance/auditing-configure
+https://learn.microsoft.com/en-us/sql/t-sql/statements/create-login-transact-sql
+https://learn.microsoft.com/en-us/sql/relational-databases/databases/contained-databases
+https://github.com/le0li9ht/Microsoft-Sentinel-Queries/tree/main/Azure%20SQL

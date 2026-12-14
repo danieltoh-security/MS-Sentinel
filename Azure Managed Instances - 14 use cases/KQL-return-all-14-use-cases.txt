@@ -1,0 +1,90 @@
+// Alert and linked-incident results for all 14 imported SQL audit rules.
+// Run in the target Sentinel workspace's Logs. Adjust Lookback to cover your tests.
+// Set the portal time range to at least Lookback.
+// Rule IDs must match the deployed rules; update them if rules were recreated.
+// Rule 11 is Azure SQL Database-only, NOT applicable to SQL Managed Instance.
+// Linked incidents can be new or existing incidents to which an alert was added.
+// Counts cover alerts observed in Lookback and incident snapshots in that period,
+// not all incidents ever created. No observed alert does not prove a rule is enabled
+// or that audit events were collected. Allow ingestion and rule scheduling delays.
+let Lookback = 7d;
+let Rules = datatable(UseCase:int, UseCaseName:string, RuleId:string)
+[
+    1,  "SQL MI - Database role member added", "739531a9-91b8-4b87-a169-000000000001",
+    2,  "SQL MI - Database authentication failure", "739531a9-91b8-4b87-a169-000000000002",
+    3,  "SQL MI - DROP DATABASE reported successful by audit", "739531a9-91b8-4b87-a169-000000000003",
+    4,  "SQL MI - Failed server login observed", "739531a9-91b8-4b87-a169-000000000004",
+    5,  "SQL MI - Multiple failed logins from one source IP", "739531a9-91b8-4b87-a169-000000000005",
+    6,  "SQL MI - Multiple failed logins for one account", "739531a9-91b8-4b87-a169-000000000006",
+    7,  "SQL MI - New server login reported successful by audit", "739531a9-91b8-4b87-a169-000000000007",
+    8,  "SQL MI - DROP TABLE reported successful by audit", "739531a9-91b8-4b87-a169-000000000008",
+    9,  "SQL MI - Member added to securityadmin", "739531a9-91b8-4b87-a169-000000000009",
+    10, "SQL MI - Member added to sysadmin", "739531a9-91b8-4b87-a169-000000000010",
+    11, "SQL Database ONLY - Member added to loginmanager or dbmanager (not MI)", "739531a9-91b8-4b87-a169-000000000011",
+    12, "SQL MI - Database role member removed", "739531a9-91b8-4b87-a169-000000000012",
+    13, "SQL MI - Member removed from securityadmin", "739531a9-91b8-4b87-a169-000000000013",
+    14, "SQL MI - Server role member removed", "739531a9-91b8-4b87-a169-000000000014"
+];
+let MatchingAlerts = materialize(
+    SecurityAlert
+    | where TimeGenerated >= ago(Lookback)
+    | extend Properties = parse_json(ExtendedProperties)
+    | extend AnalyticsRuleIds =
+        parse_json(tostring(Properties["Analytic Rule Ids"]))
+    | mv-expand RawRuleId = AnalyticsRuleIds to typeof(string)
+    // Accept either a GUID or a full rule resource ID.
+    | extend RuleId = tolower(extract(
+        @"(?i)([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$",
+        1, RawRuleId))
+    | where RuleId in (Rules | project RuleId)
+    | where isnotempty(SystemAlertId)
+    | summarize LastAlertUtc = max(TimeGenerated)
+        by RuleId, SystemAlertId
+);
+let AlertSummary =
+    MatchingAlerts
+    | summarize
+        AlertCount = count(),
+        LastAlertUtc = max(LastAlertUtc)
+        by RuleId;
+let IncidentLinks =
+    SecurityIncident
+    | where TimeGenerated >= ago(Lookback)
+    // Incident updates create multiple rows: retain the latest snapshot.
+    | summarize arg_max(TimeGenerated, *) by IncidentName
+    | mv-expand LinkedAlertId = AlertIds to typeof(string)
+    | project
+        SystemAlertId = LinkedAlertId,
+        IncidentName,
+        IncidentNumber;
+let IncidentSummary =
+    MatchingAlerts
+    | join kind=inner IncidentLinks on SystemAlertId
+    | distinct RuleId, IncidentName, IncidentNumber
+    | summarize
+        LinkedIncidentCount = count(),
+        IncidentNumbers = make_set(IncidentNumber, 50)
+        by RuleId;
+Rules
+| join kind=leftouter AlertSummary on RuleId
+| join kind=leftouter IncidentSummary on RuleId
+| extend
+    AlertCount = coalesce(AlertCount, tolong(0)),
+    LinkedIncidentCount = coalesce(LinkedIncidentCount, tolong(0))
+| extend Observation = case(
+    AlertCount > 0 and LinkedIncidentCount > 0,
+        "Alert observed; linked incident observed",
+    AlertCount > 0,
+        "Alert observed; no linked incident observed",
+    "No alert observed in selected period"
+)
+| project
+    UseCase,
+    UseCaseName,
+    AlertCount,
+    LinkedIncidentCount,
+    LastAlertUtc,
+    IncidentNumbers,
+    Observation,
+    RuleId
+| order by UseCase asc
